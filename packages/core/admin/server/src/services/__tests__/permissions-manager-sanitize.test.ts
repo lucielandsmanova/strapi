@@ -81,6 +81,7 @@ const categoryModel = {
   attributes: {
     id: { type: 'integer' },
     name: { type: 'string' },
+    description: { type: 'text' },
     hidden: { type: 'string', private: true },
   },
   config: {
@@ -425,7 +426,7 @@ describe('Permissions Manager - Sanitize', () => {
       });
     };
 
-    it('removes populated to-one relation when target content type is not readable', async () => {
+    it('returns identity-only to-one relation when parent field is readable and target content type is not readable', async () => {
       const articleSanitizeHelpers = createArticleSanitizeHelpers((can: any) => {
         can('read', articleModel.uid);
       });
@@ -437,6 +438,34 @@ describe('Permissions Manager - Sanitize', () => {
           category: {
             id: 1,
             name: 'Private Category',
+            description: 'Private Description',
+          },
+        },
+        { subject: articleModel.uid }
+      );
+
+      expect(result).toEqual({
+        id: 1,
+        title: 'Test Article',
+        category: {
+          id: 1,
+        },
+      });
+    });
+
+    it('removes relation when parent relation field is not readable even if target content type is readable', async () => {
+      const articleSanitizeHelpers = createArticleSanitizeHelpers((can: any) => {
+        can('read', articleModel.uid, 'title');
+        can(READ_ACTION, categoryModel.uid);
+      });
+
+      const result = await articleSanitizeHelpers.sanitizeOutput(
+        {
+          id: 1,
+          title: 'Test Article',
+          category: {
+            id: 1,
+            name: 'Public Category',
           },
         },
         { subject: articleModel.uid }
@@ -498,7 +527,38 @@ describe('Permissions Manager - Sanitize', () => {
       });
     });
 
-    it('keeps relation when target content type is readable through an action alias', async () => {
+    it('sanitizes readable relation with target field permissions', async () => {
+      const articleSanitizeHelpers = createArticleSanitizeHelpers((can: any) => {
+        can('read', articleModel.uid);
+        can(READ_ACTION, categoryModel.uid, 'name');
+        can(READ_ACTION, categoryModel.uid, 'hidden');
+      });
+
+      const result = await articleSanitizeHelpers.sanitizeOutput(
+        {
+          id: 1,
+          title: 'Test Article',
+          category: {
+            id: 1,
+            name: 'Public Category',
+            description: 'Restricted Description',
+            hidden: 'secret',
+          },
+        },
+        { subject: articleModel.uid }
+      );
+
+      expect(result).toEqual({
+        id: 1,
+        title: 'Test Article',
+        category: {
+          id: 1,
+          name: 'Public Category',
+        },
+      });
+    });
+
+    it('sanitizes relation fields when target content type is readable through an action alias', async () => {
       unstableAliases.mockImplementation((action: string, subject: string) => {
         if (action === READ_ACTION && subject === categoryModel.uid) {
           return ['plugin::custom.category-read'];
@@ -509,7 +569,7 @@ describe('Permissions Manager - Sanitize', () => {
 
       const articleSanitizeHelpers = createArticleSanitizeHelpers((can: any) => {
         can('read', articleModel.uid);
-        can('plugin::custom.category-read', categoryModel.uid);
+        can('plugin::custom.category-read', categoryModel.uid, 'name');
       });
 
       const result = await articleSanitizeHelpers.sanitizeOutput(
@@ -519,6 +579,7 @@ describe('Permissions Manager - Sanitize', () => {
           category: {
             id: 1,
             name: 'Alias Category',
+            description: 'Restricted Description',
           },
         },
         { subject: articleModel.uid }
@@ -534,10 +595,40 @@ describe('Permissions Manager - Sanitize', () => {
       });
     });
 
-    it('filters morph relation elements by each element read permission', async () => {
+    it('returns identity-only entries for to-many relation when target content type is not readable', async () => {
       const articleSanitizeHelpers = createArticleSanitizeHelpers((can: any) => {
         can('read', articleModel.uid);
-        can(READ_ACTION, categoryModel.uid);
+      });
+
+      const result = await articleSanitizeHelpers.sanitizeOutput(
+        {
+          id: 1,
+          title: 'Test Article',
+          categories: [
+            {
+              id: 1,
+              name: 'Private Category',
+            },
+            {
+              id: 2,
+              name: 'Another Private Category',
+            },
+          ],
+        },
+        { subject: articleModel.uid }
+      );
+
+      expect(result).toEqual({
+        id: 1,
+        title: 'Test Article',
+        categories: [{ id: 1 }, { id: 2 }],
+      });
+    });
+
+    it('sanitizes morph relation elements by each element read permission', async () => {
+      const articleSanitizeHelpers = createArticleSanitizeHelpers((can: any) => {
+        can('read', articleModel.uid);
+        can(READ_ACTION, categoryModel.uid, 'name');
       });
 
       const result = await articleSanitizeHelpers.sanitizeOutput(
@@ -549,11 +640,16 @@ describe('Permissions Manager - Sanitize', () => {
               __type: categoryModel.uid,
               id: 1,
               name: 'Readable Category',
+              description: 'Restricted Description',
             },
             {
               __type: tagModel.uid,
               id: 2,
               name: 'Unreadable Tag',
+            },
+            {
+              id: 3,
+              name: 'Malformed Relation',
             },
           ],
         },
@@ -568,6 +664,10 @@ describe('Permissions Manager - Sanitize', () => {
             __type: categoryModel.uid,
             id: 1,
             name: 'Readable Category',
+          },
+          {
+            __type: tagModel.uid,
+            id: 2,
           },
         ],
       });

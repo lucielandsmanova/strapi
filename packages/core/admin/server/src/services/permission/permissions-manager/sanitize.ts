@@ -9,6 +9,7 @@ import {
   pick,
   getOr,
   isObject,
+  isPlainObject,
   cloneDeep,
 } from 'lodash/fp';
 
@@ -166,24 +167,67 @@ export default ({ action, ability, model }: any) => {
   };
 
   const createSanitizeOutput = (options = {} as any) => {
-    const { fields } = options;
+    const { fields, getPermissionFields, outputSchema = schema } = options;
+    const outputCtx = {
+      schema: outputSchema,
+      getModel: modelCache.getModel,
+    };
 
-    const permittedFields = fields.shouldIncludeAll ? null : getOutputFields(fields.permitted);
+    const permittedFields = fields.shouldIncludeAll
+      ? null
+      : getOutputFields(fields.permitted, outputSchema);
+
+    const sanitizeOutputForSubject = async (
+      value: unknown,
+      subjectUid: string
+    ): Promise<unknown> => {
+      if (Array.isArray(value)) {
+        return Promise.all(value.map((entry) => sanitizeOutputForSubject(entry, subjectUid)));
+      }
+
+      if (value === undefined || value === null || isObject(value) === false) {
+        return value;
+      }
+
+      const targetSchema = modelCache.getModel(subjectUid);
+      const subject = asSubject(subjectUid, value);
+
+      // Relation target fields are output data: gate them with target read permissions,
+      // not with the parent mutation action that happened to return this payload.
+      const targetFields = getPermissionFieldsForActions(
+        getPermissionFields,
+        READ_ACTION,
+        subject,
+        subjectUid
+      );
+
+      const sanitizeTargetOutput = createSanitizeOutput({
+        fields: {
+          shouldIncludeAll: targetFields.shouldIncludeAll,
+          permitted: targetFields.permittedFields,
+          hasAtLeastOneRegistered: targetFields.hasAtLeastOneRegistered,
+        },
+        getPermissionFields,
+        outputSchema: targetSchema,
+      });
+
+      return sanitizeTargetOutput(value as any);
+    };
 
     return async.pipe(
       // Remove fields hidden from the admin
-      traverseEntity(omitHiddenFields, ctx),
+      traverseEntity(omitHiddenFields, outputCtx),
       // Remove private fields
-      traverseEntity(removePrivate, ctx),
+      traverseEntity(removePrivate, outputCtx),
       // Remove unallowed fields from admin::user relations
-      traverseEntity(pickAllowedAdminUserFields, ctx),
-      // Remove relations to content types that cannot be read
-      traverseEntity(removeRestrictedRelations, ctx),
+      traverseEntity(pickAllowedAdminUserFields, outputCtx),
+      // Sanitize populated relations with their target content type permissions
+      traverseEntity(sanitizeRelationOutput(sanitizeOutputForSubject), outputCtx),
       // Remove not allowed fields (RBAC)
-      traverseEntity(removeDisallowedFields(permittedFields), ctx),
+      traverseEntity(removeDisallowedFields(permittedFields), outputCtx),
       // Remove all fields of type 'password'
       sanitize.sanitizers.sanitizePasswords({
-        schema,
+        schema: outputSchema,
         getModel(uid: string) {
           return strapi.getModel(uid as UID.Schema);
         },
@@ -223,6 +267,7 @@ export default ({ action, ability, model }: any) => {
 
       const sanitizeOptions = {
         ...options,
+        getPermissionFields,
         fields: {
           shouldIncludeAll,
           permitted: permittedFields,
@@ -276,45 +321,177 @@ export default ({ action, ability, model }: any) => {
     }
   };
 
-  const canReadTarget = (targetUid?: string) => {
+  const getActionProvider = () => {
+    if (typeof strapi.service === 'function') {
+      return strapi.service('admin::permission').actionProvider;
+    }
+
+    return strapi.admin.services.permission.actionProvider;
+  };
+
+  const getActionsForSubject = (actionUid: string, subjectUid: string) => {
+    const aliases = getActionProvider().unstable_aliases(actionUid, subjectUid);
+
+    return [actionUid, ...aliases];
+  };
+
+  const getPermissionFieldsForActions = (
+    getPermissionFields: any,
+    actionUid: string,
+    subject: any,
+    subjectUid: string
+  ) => {
+    const actionResults = getActionsForSubject(actionUid, subjectUid)
+      .filter((actionForSubject) => ability.can(actionForSubject, subject))
+      .map((actionForSubject) => getPermissionFields(actionForSubject, subject));
+
+    const shouldIncludeAll = actionResults.some((result) => result.shouldIncludeAll === true);
+
+    return {
+      permittedFields: shouldIncludeAll
+        ? []
+        : uniq(actionResults.flatMap((result) => result.permittedFields)),
+      hasAtLeastOneRegistered: actionResults.some(
+        (result) => result.hasAtLeastOneRegistered === true
+      ),
+      shouldIncludeAll,
+    };
+  };
+
+  const canReadTarget = (targetUid?: string, value?: unknown) => {
     if (targetUid === undefined || targetUid === null || targetUid === '') {
       return false;
     }
 
-    const actionProvider = strapi.service('admin::permission').actionProvider;
-    const aliases = actionProvider.unstable_aliases(READ_ACTION, targetUid);
+    const subject = value !== undefined && value !== null ? asSubject(targetUid, value) : targetUid;
 
-    return [READ_ACTION, ...aliases].some((readAction) => ability.can(readAction, targetUid));
+    return getActionsForSubject(READ_ACTION, targetUid).some((readAction) =>
+      ability.can(readAction, subject)
+    );
   };
 
-  const removeRestrictedRelations = ({ key, value, attribute }: any, { remove, set }: any) => {
-    if (attribute === undefined || attribute === null || attribute.type !== 'relation') {
-      return;
-    }
+  const sanitizeRelationOutput =
+    (sanitizeOutputForSubject: (value: unknown, subjectUid: string) => Promise<unknown>) =>
+    async ({ key, value, attribute }: any, { remove, set }: any) => {
+      if (attribute === undefined || attribute === null || attribute.type !== 'relation') {
+        return;
+      }
 
-    if (isCreatorRelation(key)) {
-      return;
-    }
+      if (isCreatorRelation(key)) {
+        return;
+      }
 
-    if (isMorphToRelationalAttribute(attribute)) {
+      if (isMorphToRelationalAttribute(attribute)) {
+        if (Array.isArray(value)) {
+          const sanitizedRelations = await Promise.all(
+            value.map(async (element) => {
+              const targetUid = element?.__type;
+
+              if (targetUid === undefined || targetUid === null || targetUid === '') {
+                return undefined;
+              }
+
+              if (canReadTarget(targetUid, element) === false) {
+                return getRelationIdentity(element, { includeType: true });
+              }
+
+              return sanitizeOutputForSubject(element, targetUid);
+            })
+          );
+
+          set(
+            key,
+            sanitizedRelations.filter((relation) => relation !== undefined)
+          );
+          return;
+        }
+
+        const targetUid = value?.__type;
+
+        if (targetUid === undefined || targetUid === null || targetUid === '') {
+          remove(key);
+          return;
+        }
+
+        if (canReadTarget(targetUid, value) === false) {
+          const identity = getRelationIdentity(value, { includeType: true });
+
+          if (identity === undefined) {
+            remove(key);
+            return;
+          }
+
+          set(key, identity);
+          return;
+        }
+
+        set(key, await sanitizeOutputForSubject(value, targetUid));
+        return;
+      }
+
+      const targetUid = attribute.target;
+
+      if (
+        targetUid !== undefined &&
+        targetUid !== null &&
+        targetUid !== '' &&
+        canReadTarget(targetUid, value) === true
+      ) {
+        set(key, await sanitizeOutputForSubject(value, targetUid));
+        return;
+      }
+
+      if (isCountOnlyRelation(value)) {
+        remove(key);
+        return;
+      }
+
       if (Array.isArray(value)) {
         set(
           key,
-          value.filter((element) => canReadTarget(element?.__type) === true)
+          value
+            .map((relation) => getRelationIdentity(relation))
+            .filter((relation) => relation !== undefined)
         );
         return;
       }
 
-      if (value !== undefined && value !== null && canReadTarget(value.__type) === false) {
+      const identity = getRelationIdentity(value);
+
+      if (identity === undefined) {
         remove(key);
+        return;
       }
 
-      return;
+      set(key, identity);
+    };
+
+  const getRelationIdentity = (
+    value: unknown,
+    { includeType = false }: { includeType?: boolean } = {}
+  ) => {
+    if (value === undefined || value === null || isObject(value) === false) {
+      return undefined;
     }
 
-    if (canReadTarget(attribute.target) === false) {
-      remove(key);
+    const identity = pick(
+      includeType ? [ID_ATTRIBUTE, '__type'] : [ID_ATTRIBUTE],
+      value as Record<string, unknown>
+    );
+
+    if (identity[ID_ATTRIBUTE] === undefined) {
+      return undefined;
     }
+
+    return identity;
+  };
+
+  const isCountOnlyRelation = (value: unknown) => {
+    return (
+      isPlainObject(value) &&
+      Object.keys(value as Record<string, unknown>).length === 1 &&
+      typeof (value as { count?: unknown }).count === 'number'
+    );
   };
 
   /**
@@ -339,9 +516,9 @@ export default ({ action, ability, model }: any) => {
     return uniq([...fields, ...COMPONENT_FIELDS, ...nonVisibleWritableAttributes]);
   };
 
-  const getOutputFields = (fields = []) => {
-    const nonWritableAttributes = getNonWritableAttributes(schema);
-    const nonVisibleAttributes = getNonVisibleAttributes(schema);
+  const getOutputFields = (fields = [], outputSchema = schema) => {
+    const nonWritableAttributes = getNonWritableAttributes(outputSchema);
+    const nonVisibleAttributes = getNonVisibleAttributes(outputSchema);
 
     return uniq([
       ...fields,

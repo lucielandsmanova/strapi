@@ -176,6 +176,29 @@ const makePopulateBuilder = () => {
   return jest.fn(() => builder);
 };
 
+const getLastPopulateBuilder = () => {
+  const lastResult = mockPopulateBuilder.mock.results[mockPopulateBuilder.mock.results.length - 1];
+
+  if (lastResult === undefined) {
+    throw new Error('Expected populate-builder to have been called');
+  }
+
+  return lastResult.value;
+};
+
+const expectNoPopulateBuilderCountRelations = () => {
+  for (const result of mockPopulateBuilder.mock.results) {
+    expect(result.value.countRelations).not.toHaveBeenCalled();
+  }
+};
+
+const expectMcpPopulateBuilderContract = () => {
+  const builder = getLastPopulateBuilder();
+
+  expect(builder.populateDeep).toHaveBeenCalledWith(Infinity);
+  expectNoPopulateBuilderCountRelations();
+};
+
 // Minimal strapi-shaped object that satisfies the unit.setup.js global setter.
 // Used by handlers that reference bare `global.strapi` (singleGetHandler).
 const makeMinimalGlobalStrapi = (dbOverrides?: Record<string, unknown>): Core.Strapi =>
@@ -574,6 +597,54 @@ describe('collection-type handler: list', () => {
       results: [],
       pagination: { page: 1, pageSize: 25, total: 0 },
     });
+  });
+
+  it('returns sanitized relation fields from list results', async () => {
+    mockDocumentManager.findPage.mockResolvedValueOnce({
+      results: [
+        {
+          documentId: 'article-1',
+          title: 'Test Article',
+          category: {
+            id: 1,
+            name: 'Technology',
+            description: 'Restricted Description',
+          },
+        },
+      ],
+      pagination: { page: 1, pageSize: 25, pageCount: 1, total: 1 },
+    });
+    mockPermissionChecker.sanitizeOutput.mockImplementationOnce((doc: any) =>
+      Promise.resolve({
+        ...doc,
+        category: {
+          id: doc.category.id,
+          name: doc.category.name,
+        },
+      })
+    );
+
+    const handler = listTool.createHandler(strapi, context);
+    const result = await handler({ args: {}, extra: mockExtra });
+
+    expect(mockPermissionChecker.sanitizeOutput).toHaveBeenCalledWith(
+      expect.objectContaining({
+        category: expect.objectContaining({ description: 'Restricted Description' }),
+      })
+    );
+    expect(result.structuredContent).toMatchObject({
+      results: [
+        {
+          documentId: 'article-1',
+          title: 'Test Article',
+          category: {
+            id: 1,
+            name: 'Technology',
+          },
+        },
+      ],
+    });
+    expect((result.structuredContent as any).results[0].category.description).toBeUndefined();
   });
 
   it('throws ForbiddenError when user cannot read', async () => {
@@ -2640,10 +2711,219 @@ describe('schema: publish tool behavior contract', () => {
   });
 });
 
+describe('MCP relation populate contract', () => {
+  const collectionTools = deriveDisplayedContentTypeMcpToolDefinitions(mockStrapi, [
+    baseModel({ options: { draftAndPublish: true } }),
+  ]);
+  const singleUid = 'api::global.global';
+  const singleTools = deriveDisplayedContentTypeMcpToolDefinitions(mockStrapi, [
+    baseModel({
+      kind: 'singleType',
+      uid: singleUid,
+      apiID: 'global',
+      options: { draftAndPublish: true },
+    }),
+  ]);
+
+  const collectionStrapi = makeStrapiWithDb();
+  const listStrapi = { getModel: jest.fn(() => ({})) } as unknown as Core.Strapi;
+  const context = { userAbility: makeUserAbility(), user: mockUser };
+
+  beforeEach(() => jest.clearAllMocks());
+
+  it('list_article builds MCP populate without relation counts', async () => {
+    const listTool = collectionTools.find((tool) => tool.name === 'list_article')!;
+    const handler = listTool.createHandler(listStrapi, context);
+
+    await handler({ args: {}, extra: mockExtra });
+
+    expectMcpPopulateBuilderContract();
+  });
+
+  it('get_article builds MCP populate without relation counts', async () => {
+    const getTool = collectionTools.find((tool) => tool.name === 'get_article')!;
+    mockDocumentManager.findOne.mockResolvedValueOnce({ documentId: 'article-1' });
+
+    const handler = getTool.createHandler(collectionStrapi, context);
+    await handler({ args: { documentId: 'article-1' }, extra: mockExtra });
+
+    expectMcpPopulateBuilderContract();
+  });
+
+  it('get_article returns sanitized relation data instead of dropping readable targets', async () => {
+    const getTool = collectionTools.find((tool) => tool.name === 'get_article')!;
+    mockDocumentManager.findOne.mockResolvedValueOnce({
+      documentId: 'article-1',
+      category: {
+        id: 1,
+        name: 'Technology',
+        description: 'Restricted',
+        hidden: true,
+      },
+    });
+    mockPermissionChecker.sanitizeOutput.mockImplementationOnce((doc: any) =>
+      Promise.resolve({
+        ...doc,
+        category: {
+          id: doc.category.id,
+          name: doc.category.name,
+        },
+      })
+    );
+
+    const handler = getTool.createHandler(collectionStrapi, context);
+    const result = await handler({ args: { documentId: 'article-1' }, extra: mockExtra });
+    const category = (result.structuredContent as any).data.category;
+
+    expect(category).toMatchObject({ id: 1, name: 'Technology' });
+    expect(category.description).toBeUndefined();
+    expect(category.hidden).toBeUndefined();
+  });
+
+  it('list_article returns relation data for tags, not tags.count', async () => {
+    const listTool = collectionTools.find((tool) => tool.name === 'list_article')!;
+    mockDocumentManager.findPage.mockResolvedValueOnce({
+      results: [
+        {
+          documentId: 'article-1',
+          tags: [{ id: 1, name: 'MCP' }],
+        },
+      ],
+      pagination: { page: 1, pageSize: 25, pageCount: 1, total: 1 },
+    });
+
+    const handler = listTool.createHandler(listStrapi, context);
+    const result = await handler({ args: {}, extra: mockExtra });
+    const tags = (result.structuredContent as any).results[0].tags;
+
+    expect(tags).toEqual([{ id: 1, name: 'MCP' }]);
+    expect(tags.count).toBeUndefined();
+    expectMcpPopulateBuilderContract();
+  });
+
+  it('single-type get builds MCP populate without relation counts', async () => {
+    const getTool = singleTools.find((tool) => tool.name === 'get_global')!;
+    mockDocumentManager.findMany.mockResolvedValueOnce([{ documentId: 'global-1' }]);
+
+    const handler = getTool.createHandler(collectionStrapi, context);
+    await handler({ args: {}, extra: mockExtra });
+
+    expectMcpPopulateBuilderContract();
+  });
+
+  it('collection mutations that return documents pass explicit MCP populate', async () => {
+    const createTool = collectionTools.find((tool) => tool.name === 'create_article')!;
+    const updateTool = collectionTools.find((tool) => tool.name === 'update_article')!;
+    const publishTool = collectionTools.find((tool) => tool.name === 'publish_article')!;
+    const unpublishTool = collectionTools.find((tool) => tool.name === 'unpublish_article')!;
+    const discardTool = collectionTools.find((tool) => tool.name === 'discard_article_draft')!;
+
+    await createTool.createHandler(
+      collectionStrapi,
+      context
+    )({ args: { data: {} }, extra: mockExtra });
+    expect(mockDocumentManager.create).toHaveBeenLastCalledWith(
+      'api::article.article',
+      expect.objectContaining({ populate: expect.any(Object) })
+    );
+
+    mockDocumentManager.findOne.mockResolvedValueOnce({ documentId: 'article-1' });
+    mockDocumentManager.exists.mockResolvedValueOnce(true);
+    await updateTool.createHandler(
+      collectionStrapi,
+      context
+    )({
+      args: { documentId: 'article-1', data: {} },
+      extra: mockExtra,
+    });
+    expect(mockDocumentManager.update).toHaveBeenLastCalledWith(
+      'article-1',
+      'api::article.article',
+      expect.objectContaining({ populate: expect.any(Object) })
+    );
+
+    mockDocumentManager.exists.mockResolvedValueOnce(true);
+    mockDocumentManager.findOne.mockResolvedValueOnce({ documentId: 'article-1' });
+    await publishTool.createHandler(
+      collectionStrapi,
+      context
+    )({
+      args: { documentId: 'article-1' },
+      extra: mockExtra,
+    });
+    expect(mockDocumentManager.publish).toHaveBeenLastCalledWith(
+      'article-1',
+      'api::article.article',
+      expect.objectContaining({ populate: expect.any(Object) })
+    );
+
+    mockDocumentManager.findOne.mockResolvedValueOnce({ documentId: 'article-1' });
+    await unpublishTool.createHandler(
+      collectionStrapi,
+      context
+    )({
+      args: { documentId: 'article-1' },
+      extra: mockExtra,
+    });
+    expect(mockDocumentManager.unpublish).toHaveBeenLastCalledWith(
+      'article-1',
+      'api::article.article',
+      expect.objectContaining({ populate: expect.any(Object) })
+    );
+
+    mockDocumentManager.findOne.mockResolvedValueOnce({ documentId: 'article-1' });
+    await discardTool.createHandler(
+      collectionStrapi,
+      context
+    )({
+      args: { documentId: 'article-1' },
+      extra: mockExtra,
+    });
+    expect(mockDocumentManager.discardDraft).toHaveBeenLastCalledWith(
+      'article-1',
+      'api::article.article',
+      expect.objectContaining({ populate: expect.any(Object) })
+    );
+
+    expectNoPopulateBuilderCountRelations();
+  });
+
+  it('single-type create/update paths pass explicit MCP populate', async () => {
+    const writeTool = singleTools.find((tool) => tool.name === 'write_global')!;
+    const dbQueryFindOne = jest.fn<Promise<{ documentId: string } | null>, []>(() =>
+      Promise.resolve(null)
+    );
+    const strapi = makeStrapiWithDb({
+      db: {
+        transaction: jest.fn(async (cb: () => Promise<unknown>) => cb()),
+        query: jest.fn(() => ({ findOne: dbQueryFindOne })),
+      },
+    });
+
+    mockDocumentManager.findMany.mockResolvedValueOnce([]);
+    await writeTool.createHandler(strapi, context)({ args: { data: {} }, extra: mockExtra });
+    expect(mockDocumentManager.create).toHaveBeenLastCalledWith(
+      singleUid,
+      expect.objectContaining({ populate: expect.any(Object) })
+    );
+
+    dbQueryFindOne.mockResolvedValueOnce({ documentId: 'global-1' });
+    mockDocumentManager.findMany.mockResolvedValueOnce([{ documentId: 'global-1' }]);
+    await writeTool.createHandler(strapi, context)({ args: { data: {} }, extra: mockExtra });
+    expect(mockDocumentManager.update).toHaveBeenLastCalledWith(
+      'global-1',
+      singleUid,
+      expect.objectContaining({ populate: expect.any(Object) })
+    );
+
+    expectNoPopulateBuilderCountRelations();
+  });
+});
+
 // ---------------------------------------------------------------------------
 // Phase 5 — Populate depth presets (F5, F14)
 // TODO @Nico Phase 5: add describe('handler populate presets') asserting populateDeep depth
-//   per operation — list=1, get=bounded, single read/write/delete=bounded, lifecycle=shallow
+//   per operation after MCP relation payload contract is finalized.
 // ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------

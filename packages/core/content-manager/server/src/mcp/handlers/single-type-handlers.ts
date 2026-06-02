@@ -4,8 +4,8 @@ import type { Core, Modules, UID } from '@strapi/types';
 import { getService } from '../../utils';
 import { getDocumentLocaleAndStatus } from '../../controllers/validation/dimensions';
 import { formatDocumentWithMetadata } from '../../controllers/utils/metadata';
-import { getPopulateForLocalizations } from '../../services/utils/populate';
 import { MCP_NOT_FOUND_DOCUMENT } from './constants';
+import { buildMcpPopulate } from './populate';
 import { isContentTypeLocalized } from '../permissions';
 import { ok } from '../utils';
 
@@ -63,12 +63,7 @@ export const singleCreateOrUpdate = async (
   const sanitizedQuery = await permissionChecker.sanitizedQuery.update({ locale });
   const { locale: resolvedLocale } = await getDocumentLocaleAndStatus({ locale }, uid);
 
-  const populate = await getService('populate-builder')(typedUid)
-    .populateFromQuery(sanitizedQuery)
-    .populateDeep(Infinity)
-    .countRelations()
-    .withPopulateOverride(getPopulateForLocalizations(typedUid))
-    .build();
+  const populate = await buildMcpPopulate(typedUid, sanitizedQuery);
 
   const draftFindQuery: McpDocumentQuery = {
     ...sanitizedQuery,
@@ -111,6 +106,7 @@ export const singleCreateOrUpdate = async (
         data: sanitizedData,
         ...sanitizedQuery,
         locale: resolvedLocale,
+        populate,
       });
     } else {
       doc = await documentManager.update(documentId, typedUid, {
@@ -160,12 +156,7 @@ export const createSingleGetHandler =
       uid
     );
 
-    const populate = await getService('populate-builder')(typedUid)
-      .populateFromQuery(permissionQuery)
-      .populateDeep(Infinity)
-      .countRelations()
-      .withPopulateOverride(getPopulateForLocalizations(typedUid))
-      .build();
+    const populate = await buildMcpPopulate(typedUid, permissionQuery);
 
     const versionFindQuery: McpDocumentQuery = {
       ...permissionQuery,
@@ -252,12 +243,7 @@ export const createSingleDeleteHandler =
 
     const sanitizedQuery = await permissionChecker.sanitizedQuery.delete({ locale });
 
-    const populate = await getService('populate-builder')(typedUid)
-      .populateFromQuery(sanitizedQuery)
-      .populateDeep(Infinity)
-      .countRelations()
-      .withPopulateOverride(getPopulateForLocalizations(typedUid))
-      .build();
+    const populate = await buildMcpPopulate(typedUid, sanitizedQuery);
 
     const { locale: resolvedLocale } = await getDocumentLocaleAndStatus({ locale }, uid);
 
@@ -315,9 +301,11 @@ export const createSinglePublishHandler =
     const publishedDocument = await strapi.db.transaction(async () => {
       const sanitizedQuery = await permissionChecker.sanitizedQuery.publish({ locale });
       const { locale: resolvedLocale } = await getDocumentLocaleAndStatus({ locale }, uid);
+      const populate = await buildMcpPopulate(typedUid, sanitizedQuery);
 
       const publishFindQuery: McpDocumentQuery = {
         ...sanitizedQuery,
+        populate,
         locale: resolvedLocale,
         status: 'draft',
       };
@@ -335,6 +323,7 @@ export const createSinglePublishHandler =
 
       const publishResult = await documentManager.publish(document.documentId, typedUid, {
         locale: resolvedLocale,
+        populate,
       });
 
       return publishResult?.at(0);
@@ -376,8 +365,13 @@ export const createSingleUnpublishHandler =
 
     const sanitizedQuery = await permissionChecker.sanitizedQuery.unpublish({ locale });
     const { locale: resolvedLocale } = await getDocumentLocaleAndStatus({ locale }, uid);
+    const populate = await buildMcpPopulate(typedUid, sanitizedQuery);
 
-    const unpublishFindQuery: McpDocumentQuery = { ...sanitizedQuery, locale: resolvedLocale };
+    const unpublishFindQuery: McpDocumentQuery = {
+      ...sanitizedQuery,
+      populate,
+      locale: resolvedLocale,
+    };
     const document = await getService('document-manager')
       .findMany(unpublishFindQuery as McpFindManyParams, typedUid)
       .then((docs: any[]) => docs[0]);
@@ -398,12 +392,16 @@ export const createSingleUnpublishHandler =
       if (discardDraft === true) {
         await documentManager.discardDraft(document.documentId, typedUid, {
           locale: resolvedLocale,
+          populate,
         });
       }
 
       return asyncPipe.pipe(
         (doc: any) =>
-          documentManager.unpublish(doc.documentId, typedUid, { locale: resolvedLocale }),
+          documentManager.unpublish(doc.documentId, typedUid, {
+            locale: resolvedLocale,
+            populate,
+          }),
         permissionChecker.sanitizeOutput,
         (doc: any) => formatDocumentWithMetadata(permissionChecker, typedUid, doc)
       )(document);
@@ -437,9 +435,11 @@ export const createSingleDiscardDraftHandler =
 
     const sanitizedQuery = await permissionChecker.sanitizedQuery.discard({ locale });
     const { locale: resolvedLocale } = await getDocumentLocaleAndStatus({ locale }, uid);
+    const populate = await buildMcpPopulate(typedUid, sanitizedQuery);
 
     const discardFindQuery: McpDocumentQuery = {
       ...sanitizedQuery,
+      populate,
       locale: resolvedLocale,
       status: 'published',
     };
@@ -457,7 +457,10 @@ export const createSingleDiscardDraftHandler =
 
     const discardedDocument = await asyncPipe.pipe(
       (doc: any) =>
-        documentManager.discardDraft(doc.documentId, typedUid, { locale: resolvedLocale }),
+        documentManager.discardDraft(doc.documentId, typedUid, {
+          locale: resolvedLocale,
+          populate,
+        }),
       permissionChecker.sanitizeOutput,
       (doc: any) => formatDocumentWithMetadata(permissionChecker, typedUid, doc)
     )(document);

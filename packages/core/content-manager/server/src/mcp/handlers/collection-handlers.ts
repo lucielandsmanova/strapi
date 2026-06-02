@@ -5,12 +5,12 @@ import { getService } from '../../utils';
 import { getDocumentLocaleAndStatus } from '../../controllers/validation/dimensions';
 import { formatDocumentWithMetadata } from '../../controllers/utils/metadata';
 import { indexByDocumentId } from '../../controllers/utils/document-status';
-import { getPopulateForLocalizations } from '../../services/utils/populate';
 import {
   MCP_NOT_FOUND_DOCUMENT,
   MCP_NOT_FOUND_LOCALE,
   MCP_NOT_FOUND_OR_PUBLISHED,
 } from './constants';
+import { buildMcpPopulate } from './populate';
 import { isContentTypeLocalized } from '../permissions';
 import { ok } from '../utils';
 
@@ -93,12 +93,7 @@ export const createCollectionListHandler =
 
     const permissionQuery = await permissionChecker.sanitizedQuery.read(query);
 
-    const populate = await getService('populate-builder')(uid)
-      .populateFromQuery(permissionQuery)
-      .populateDeep(1)
-      .countRelations({ toOne: false, toMany: true })
-      .withPopulateOverride(getPopulateForLocalizations(uid))
-      .build();
+    const populate = await buildMcpPopulate(uid, permissionQuery);
 
     const { locale: resolvedLocale, status: resolvedStatus } = await getDocumentLocaleAndStatus(
       { locale, status },
@@ -159,12 +154,7 @@ export const createCollectionGetHandler =
 
     const permissionQuery = await permissionChecker.sanitizedQuery.read({ locale, status });
 
-    const populate = await getService('populate-builder')(uid)
-      .populateFromQuery(permissionQuery)
-      .populateDeep(Infinity)
-      .countRelations()
-      .withPopulateOverride(getPopulateForLocalizations(uid))
-      .build();
+    const populate = await buildMcpPopulate(uid, permissionQuery);
 
     const { locale: resolvedLocale, status: resolvedStatus } = await getDocumentLocaleAndStatus(
       { locale, status },
@@ -232,12 +222,14 @@ export const createCollectionCreateHandler =
     ) as Record<string, unknown>;
 
     const { locale: resolvedLocale, status } = await getDocumentLocaleAndStatus({ locale }, uid);
+    const populate = await buildMcpPopulate(uid, {});
 
     const result = await strapi.db.transaction(async () => {
       const document = await documentManager.create(uid, {
         data: sanitizedData,
         locale: resolvedLocale,
         status,
+        populate,
       });
 
       const sanitizedDocument = await permissionChecker.sanitizeOutput(document);
@@ -274,9 +266,7 @@ export const createCollectionUpdateHandler =
     }
 
     const permissionQuery = await permissionChecker.sanitizedQuery.update({ locale });
-    const populate = await getService('populate-builder')(uid)
-      .populateFromQuery(permissionQuery)
-      .build();
+    const populate = await buildMcpPopulate(uid, permissionQuery);
 
     const { locale: resolvedLocale } = await getDocumentLocaleAndStatus({ locale }, uid);
 
@@ -315,7 +305,7 @@ export const createCollectionUpdateHandler =
       const updatedDocument = await documentManager.update(
         documentVersion?.documentId ?? documentId,
         uid,
-        { data: sanitizedData, locale: resolvedLocale }
+        { data: sanitizedData, locale: resolvedLocale, populate }
       );
 
       const sanitizedDocument = await permissionChecker.sanitizeOutput(updatedDocument);
@@ -402,6 +392,7 @@ export const createCollectionPublishHandler =
     }
 
     const { locale: resolvedLocale } = await getDocumentLocaleAndStatus({ locale }, uid);
+    const populate = await buildMcpPopulate(uid, {});
 
     const publishedDocument = await strapi.db.transaction(async () => {
       const exists = await documentManager.exists(uid, documentId);
@@ -410,6 +401,7 @@ export const createCollectionPublishHandler =
       }
 
       const document = await documentManager.findOne(documentId, uid, {
+        populate,
         locale: resolvedLocale,
         status: 'draft',
       });
@@ -424,6 +416,7 @@ export const createCollectionPublishHandler =
 
       const publishResult = await documentManager.publish(document.documentId, uid, {
         locale: resolvedLocale,
+        populate,
       });
 
       if (!publishResult || publishResult.length === 0) {
@@ -467,9 +460,7 @@ export const createCollectionUnpublishHandler =
     }
 
     const permissionQuery = await permissionChecker.sanitizedQuery.unpublish({ locale });
-    const populate = await getService('populate-builder')(uid)
-      .populateFromQuery(permissionQuery)
-      .build();
+    const populate = await buildMcpPopulate(uid, permissionQuery);
 
     const { locale: resolvedLocale } = await getDocumentLocaleAndStatus({ locale }, uid);
 
@@ -493,10 +484,16 @@ export const createCollectionUnpublishHandler =
 
     const unpublishedDocument = await strapi.db.transaction(async () => {
       if (discardDraft === true) {
-        await documentManager.discardDraft(document.documentId, uid, { locale: resolvedLocale });
+        await documentManager.discardDraft(document.documentId, uid, {
+          locale: resolvedLocale,
+          populate,
+        });
       }
 
-      return documentManager.unpublish(document.documentId, uid, { locale: resolvedLocale });
+      return documentManager.unpublish(document.documentId, uid, {
+        locale: resolvedLocale,
+        populate,
+      });
     });
 
     const sanitizedDocument = await permissionChecker.sanitizeOutput(unpublishedDocument);
@@ -528,9 +525,7 @@ export const createCollectionDiscardDraftHandler =
     }
 
     const permissionQuery = await permissionChecker.sanitizedQuery.discard({ locale });
-    const populate = await getService('populate-builder')(uid)
-      .populateFromQuery(permissionQuery)
-      .build();
+    const populate = await buildMcpPopulate(uid, permissionQuery);
 
     const { locale: resolvedLocale } = await getDocumentLocaleAndStatus({ locale }, uid);
 
@@ -549,7 +544,11 @@ export const createCollectionDiscardDraftHandler =
     }
 
     const discardedDocument = await asyncPipe.pipe(
-      (doc: any) => documentManager.discardDraft(doc.documentId, uid, { locale: resolvedLocale }),
+      (doc: any) =>
+        documentManager.discardDraft(doc.documentId, uid, {
+          locale: resolvedLocale,
+          populate,
+        }),
       permissionChecker.sanitizeOutput,
       (doc: any) => formatDocumentWithMetadata(permissionChecker, uid, doc)
     )(document);
