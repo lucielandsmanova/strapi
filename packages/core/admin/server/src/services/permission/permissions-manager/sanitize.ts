@@ -22,11 +22,12 @@ import {
   traverse,
   createModelCache,
 } from '@strapi/utils';
+import adminConstants from '../../constants';
 import { createPermissionFieldsCache } from './permission-fields';
 import { ADMIN_USER_ALLOWED_FIELDS } from '../../../domain/user';
 
 const {
-  visitors: { removePassword, expandWildcardPopulate },
+  visitors: { removePassword, removePrivate, expandWildcardPopulate },
 } = sanitize;
 
 const {
@@ -35,6 +36,7 @@ const {
   getNonVisibleAttributes,
   getNonWritableAttributes,
   getWritableAttributes,
+  isMorphToRelationalAttribute,
 } = contentTypes;
 const {
   ID_ATTRIBUTE,
@@ -45,6 +47,8 @@ const {
   CREATED_BY_ATTRIBUTE,
   UPDATED_BY_ATTRIBUTE,
 } = constants;
+
+const { READ_ACTION } = adminConstants;
 
 const COMPONENT_FIELDS = ['__component'];
 const STATIC_FIELDS = [ID_ATTRIBUTE, DOC_ID_ATTRIBUTE];
@@ -169,8 +173,12 @@ export default ({ action, ability, model }: any) => {
     return async.pipe(
       // Remove fields hidden from the admin
       traverseEntity(omitHiddenFields, ctx),
+      // Remove private fields
+      traverseEntity(removePrivate, ctx),
       // Remove unallowed fields from admin::user relations
       traverseEntity(pickAllowedAdminUserFields, ctx),
+      // Remove relations to content types that cannot be read
+      traverseEntity(removeRestrictedRelations, ctx),
       // Remove not allowed fields (RBAC)
       traverseEntity(removeDisallowedFields(permittedFields), ctx),
       // Remove all fields of type 'password'
@@ -201,9 +209,7 @@ export default ({ action, ability, model }: any) => {
   const wrapSanitize = (createSanitizeFunction: any) => {
     const { getPermissionFields } = createPermissionFieldsCache(ability);
 
-    // TODO
-    // @ts-expect-error define the correct return type
-    const wrappedSanitize = async (data: unknown, options = {} as any) => {
+    const wrappedSanitize = async (data: unknown, options = {} as any): Promise<unknown> => {
       if (isArray(data)) {
         return Promise.all(data.map((entity: unknown) => wrappedSanitize(entity, options)));
       }
@@ -270,6 +276,47 @@ export default ({ action, ability, model }: any) => {
     }
   };
 
+  const canReadTarget = (targetUid?: string) => {
+    if (targetUid === undefined || targetUid === null || targetUid === '') {
+      return false;
+    }
+
+    const actionProvider = strapi.service('admin::permission').actionProvider;
+    const aliases = actionProvider.unstable_aliases(READ_ACTION, targetUid);
+
+    return [READ_ACTION, ...aliases].some((readAction) => ability.can(readAction, targetUid));
+  };
+
+  const removeRestrictedRelations = ({ key, value, attribute }: any, { remove, set }: any) => {
+    if (attribute === undefined || attribute === null || attribute.type !== 'relation') {
+      return;
+    }
+
+    if (isCreatorRelation(key)) {
+      return;
+    }
+
+    if (isMorphToRelationalAttribute(attribute)) {
+      if (Array.isArray(value)) {
+        set(
+          key,
+          value.filter((element) => canReadTarget(element?.__type) === true)
+        );
+        return;
+      }
+
+      if (value !== undefined && value !== null && canReadTarget(value.__type) === false) {
+        remove(key);
+      }
+
+      return;
+    }
+
+    if (canReadTarget(attribute.target) === false) {
+      remove(key);
+    }
+  };
+
   /**
    * Visitor used to omit disallowed fields from the admin users entities & avoid leaking sensitive information
    */
@@ -277,6 +324,10 @@ export default ({ action, ability, model }: any) => {
     if (schema.uid === 'admin::user' && attribute && !ADMIN_USER_ALLOWED_FIELDS.includes(key)) {
       remove(key);
     }
+  };
+
+  const isCreatorRelation = (key: string) => {
+    return [CREATED_BY_ATTRIBUTE, UPDATED_BY_ATTRIBUTE].includes(key);
   };
 
   const getInputFields = (fields = []) => {

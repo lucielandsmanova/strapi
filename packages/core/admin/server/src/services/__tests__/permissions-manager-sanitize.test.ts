@@ -3,6 +3,8 @@ import { pick } from 'lodash/fp';
 import sift from 'sift';
 import createSanitizeHelpers from '../permission/permissions-manager/sanitize';
 
+const READ_ACTION = 'plugin::content-manager.explorer.read';
+
 const allowedOperations = [
   '$or',
   '$and',
@@ -74,12 +76,39 @@ const adminUserModel = {
   },
 };
 
+const categoryModel = {
+  uid: 'api::category.category',
+  attributes: {
+    id: { type: 'integer' },
+    name: { type: 'string' },
+    hidden: { type: 'string', private: true },
+  },
+  config: {
+    attributes: {},
+  },
+};
+
+const tagModel = {
+  uid: 'api::tag.tag',
+  attributes: {
+    id: { type: 'integer' },
+    name: { type: 'string' },
+  },
+  config: {
+    attributes: {},
+  },
+};
+
 const articleModel = {
   uid: 'api::article.article',
   attributes: {
     id: { type: 'integer' },
     title: { type: 'string' },
     content: { type: 'text' },
+    category: { type: 'relation', relation: 'oneToOne', target: categoryModel.uid },
+    categories: { type: 'relation', relation: 'oneToMany', target: categoryModel.uid },
+    tags: { type: 'relation', relation: 'manyToMany', target: tagModel.uid },
+    related: { type: 'relation', relation: 'morphToMany' },
     createdBy: { type: 'relation', relation: 'oneToOne', target: 'admin::user' },
     updatedBy: { type: 'relation', relation: 'oneToOne', target: 'admin::user' },
   },
@@ -98,13 +127,26 @@ const models: Record<string, any> = {
   'api::foo.foo': fooModel,
   'admin::user': adminUserModel,
   'api::article.article': articleModel,
+  'api::category.category': categoryModel,
+  'api::tag.tag': tagModel,
 };
+
+const unstableAliases = jest.fn<string[], [string, string]>(() => []);
 
 describe('Permissions Manager - Sanitize', () => {
   beforeAll(() => {
     global.strapi = {
       getModel(uid: string) {
         return models[uid] || fooModel;
+      },
+      admin: {
+        services: {
+          permission: {
+            actionProvider: {
+              unstable_aliases: unstableAliases,
+            },
+          },
+        },
       },
     } as any;
 
@@ -116,6 +158,11 @@ describe('Permissions Manager - Sanitize', () => {
         ability: defineAbility((can: any) => can('read', 'api::foo.foo')),
       })
     );
+  });
+
+  beforeEach(() => {
+    unstableAliases.mockReset();
+    unstableAliases.mockReturnValue([]);
   });
 
   describe('Sanitize Output', () => {
@@ -365,6 +412,193 @@ describe('Permissions Manager - Sanitize', () => {
         });
 
         expect(result.populate.updatedBy.filters).toEqual({});
+      });
+    });
+  });
+
+  describe('Sanitize Output removes relations to unreadable targets', () => {
+    const createArticleSanitizeHelpers = (register: any) => {
+      return createSanitizeHelpers({
+        action: 'read',
+        model: articleModel.uid,
+        ability: defineAbility(register),
+      });
+    };
+
+    it('removes populated to-one relation when target content type is not readable', async () => {
+      const articleSanitizeHelpers = createArticleSanitizeHelpers((can: any) => {
+        can('read', articleModel.uid);
+      });
+
+      const result = await articleSanitizeHelpers.sanitizeOutput(
+        {
+          id: 1,
+          title: 'Test Article',
+          category: {
+            id: 1,
+            name: 'Private Category',
+          },
+        },
+        { subject: articleModel.uid }
+      );
+
+      expect(result).toEqual({
+        id: 1,
+        title: 'Test Article',
+      });
+    });
+
+    it('removes to-many relation count object when target content type is not readable', async () => {
+      const articleSanitizeHelpers = createArticleSanitizeHelpers((can: any) => {
+        can('read', articleModel.uid);
+      });
+
+      const result = await articleSanitizeHelpers.sanitizeOutput(
+        {
+          id: 1,
+          title: 'Test Article',
+          categories: {
+            count: 2,
+          },
+        },
+        { subject: articleModel.uid }
+      );
+
+      expect(result).toEqual({
+        id: 1,
+        title: 'Test Article',
+      });
+    });
+
+    it('keeps relation when target content type is readable through direct read permission', async () => {
+      const articleSanitizeHelpers = createArticleSanitizeHelpers((can: any) => {
+        can('read', articleModel.uid);
+        can(READ_ACTION, categoryModel.uid);
+      });
+
+      const result = await articleSanitizeHelpers.sanitizeOutput(
+        {
+          id: 1,
+          title: 'Test Article',
+          category: {
+            id: 1,
+            name: 'Public Category',
+          },
+        },
+        { subject: articleModel.uid }
+      );
+
+      expect(result).toEqual({
+        id: 1,
+        title: 'Test Article',
+        category: {
+          id: 1,
+          name: 'Public Category',
+        },
+      });
+    });
+
+    it('keeps relation when target content type is readable through an action alias', async () => {
+      unstableAliases.mockImplementation((action: string, subject: string) => {
+        if (action === READ_ACTION && subject === categoryModel.uid) {
+          return ['plugin::custom.category-read'];
+        }
+
+        return [];
+      });
+
+      const articleSanitizeHelpers = createArticleSanitizeHelpers((can: any) => {
+        can('read', articleModel.uid);
+        can('plugin::custom.category-read', categoryModel.uid);
+      });
+
+      const result = await articleSanitizeHelpers.sanitizeOutput(
+        {
+          id: 1,
+          title: 'Test Article',
+          category: {
+            id: 1,
+            name: 'Alias Category',
+          },
+        },
+        { subject: articleModel.uid }
+      );
+
+      expect(result).toEqual({
+        id: 1,
+        title: 'Test Article',
+        category: {
+          id: 1,
+          name: 'Alias Category',
+        },
+      });
+    });
+
+    it('filters morph relation elements by each element read permission', async () => {
+      const articleSanitizeHelpers = createArticleSanitizeHelpers((can: any) => {
+        can('read', articleModel.uid);
+        can(READ_ACTION, categoryModel.uid);
+      });
+
+      const result = await articleSanitizeHelpers.sanitizeOutput(
+        {
+          id: 1,
+          title: 'Test Article',
+          related: [
+            {
+              __type: categoryModel.uid,
+              id: 1,
+              name: 'Readable Category',
+            },
+            {
+              __type: tagModel.uid,
+              id: 2,
+              name: 'Unreadable Tag',
+            },
+          ],
+        },
+        { subject: articleModel.uid }
+      );
+
+      expect(result).toEqual({
+        id: 1,
+        title: 'Test Article',
+        related: [
+          {
+            __type: categoryModel.uid,
+            id: 1,
+            name: 'Readable Category',
+          },
+        ],
+      });
+    });
+
+    it('removes private attributes from nested populated content', async () => {
+      const articleSanitizeHelpers = createArticleSanitizeHelpers((can: any) => {
+        can('read', articleModel.uid);
+        can(READ_ACTION, categoryModel.uid);
+      });
+
+      const result = await articleSanitizeHelpers.sanitizeOutput(
+        {
+          id: 1,
+          title: 'Test Article',
+          category: {
+            id: 1,
+            name: 'Public Category',
+            hidden: 'secret',
+          },
+        },
+        { subject: articleModel.uid }
+      );
+
+      expect(result).toEqual({
+        id: 1,
+        title: 'Test Article',
+        category: {
+          id: 1,
+          name: 'Public Category',
+        },
       });
     });
   });
